@@ -1,6 +1,8 @@
 import argparse
+import html
 import json
 import os
+import re
 import sys
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
@@ -83,6 +85,89 @@ def build_payload(start):
     }
 
 
+CODES_URL = "https://heartopia-life.pages.dev/zh-tw/codes/"
+REWARD_ZH = [
+    ("Moonlight Crystals", "月光水晶"),
+    ("Wishing Stars", "滿願星"),
+    ("Mermaid Perfume", "美人魚香水"),
+    ("Mermaid Fish Attractor", "美人魚誘魚器"),
+    ("Crafty Repair Kits", "維修盒"),
+    ("Repair Kits", "維修盒"),
+    ("Premium Fertilizer", "高級肥料"),
+    ("Growth Boosters", "成長加速劑"),
+    ("Rainbow Bouquet", "彩虹花束"),
+    ("Surprise Gacha", "驚喜扭蛋"),
+    ("Gold", "金幣"),
+]
+
+
+def fetch_codes(now):
+    """抓 heartopia.life 繁中碼表嘅有效碼段，過濾已到期，按到期日排序。
+
+    抓唔到／格式變咗就回傳空 list，唔影響週報本身。
+    """
+    try:
+        resp = requests.get(
+            CODES_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        resp.raise_for_status()
+        section = resp.text.split("codes-zh-tw-active-start")[1] \
+            .split("codes-zh-tw-active-end")[0]
+    except Exception as exc:
+        print(f"兌換碼抓取失敗，跳過：{exc}", file=sys.stderr)
+        return []
+
+    codes = []
+    row_re = re.compile(
+        r'<code class="code-value[^"]*">([^<]+)</code>.*?'
+        r'<td class="px-4 py-3 text-cozy-wood">([^<]*)</td>\s*'
+        r'<td class="px-4 py-3 text-cozy-wood">([^<]*)</td>',
+        re.S)
+    for code, reward, expiry in row_re.findall(section):
+        code = html.unescape(code).strip()
+        reward = html.unescape(reward).strip()
+        expiry = html.unescape(expiry).strip()
+        if not re.fullmatch(r"[A-Za-z0-9]{4,24}", code):
+            continue
+        expires_at = None
+        match = re.match(r"(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) UTC", expiry)
+        if match:
+            expires_at = datetime.strptime(
+                f"{match.group(1)} {match.group(2)}",
+                "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+            if expires_at <= now:
+                continue
+        for en, zh in REWARD_ZH:
+            reward = reward.replace(en, zh)
+        codes.append({"code": code, "reward": reward,
+                      "expires_at": expires_at})
+    codes.sort(key=lambda c: c["expires_at"] or
+               datetime.max.replace(tzinfo=timezone.utc))
+    return codes[:30]
+
+
+def build_codes_payload(codes):
+    lines = []
+    for item in codes:
+        line = f"`{item['code']}`"
+        if item["reward"]:
+            line += f" — {item['reward']}"
+        if item["expires_at"]:
+            local = item["expires_at"].astimezone(HK_TZ)
+            line += f"（到期 {local:%m/%d}）"
+        lines.append(line)
+    return {
+        "username": "心動小鎮採集小助手",
+        "avatar_url": "https://i.imgur.com/P480et0.jpeg",
+        "embeds": [{
+            "title": "🎁 本週有效兌換碼（港澳台服）",
+            "description": "\n".join(lines),
+            "color": 15844367,
+            "footer": {"text": "兌換：設定 → 一般 → Redeem Code"
+                               " • 資料來源 heartopia.life"},
+        }],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true",
@@ -106,9 +191,12 @@ def main():
     # 本星期 = 今日起（星期日）至星期六；dry-run/force 時用該週星期日
     start = today - timedelta(days=(today.weekday() + 1) % 7)
     payload = build_payload(start)
+    codes = fetch_codes(datetime.now(timezone.utc))
+    codes_payload = build_codes_payload(codes) if codes else None
 
     if dry_run:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps(codes_payload, ensure_ascii=False, indent=2))
         return 0
 
     webhook_url = os.environ.get("DISCORD_WEBHOOK")
@@ -121,6 +209,16 @@ def main():
     if not response.ok:
         print(response.text, file=sys.stderr)
         return 1
+
+    # 兌換碼去另一頻道；未設定 webhook 就跳過，唔影響週報
+    codes_webhook = os.environ.get("DISCORD_WEBHOOK_CODES")
+    if codes_payload and codes_webhook:
+        resp = requests.post(codes_webhook, json=codes_payload, timeout=30)
+        print(f"Codes Discord Response Status Code: {resp.status_code}")
+        if not resp.ok:
+            print(resp.text, file=sys.stderr)
+    elif codes_payload:
+        print("未設定 DISCORD_WEBHOOK_CODES，兌換碼唔發送。")
     return 0
 
 
